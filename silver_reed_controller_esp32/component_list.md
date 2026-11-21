@@ -23,6 +23,8 @@ Every part on the controller circuit diagram. **Source** shows where each value 
 | F1 | Resettable fuse, PPTC | 0.75 A hold | Protects the VDRIVE line, between Q1 and R3/C1 | Gate circuit |
 | D1 | LED, blue | — | GPIO32 through R8. Mirrors DOB, PWM dimmed | Sketch |
 | D2 | LED, red | — | GPIO4 through R9. Flashes on the ! warning | Sketch |
+| D3 | RGB LED, WS2812B-V6 (optional, instead of D1/D2) | 3.3–5.3 V | DIN from GPIO18, VDD from **3V3** (not 5V, so the 3.3 V data level is valid), GND. Shows the same colors as D1/D2 | Sketch |
+| C2 | Capacitor | 100 nF | Across D3's VDD and GND, next to the LED | Datasheet practice |
 | SW1 | Push button, normally open | — | Menu button, GPIO33 to ground, internal pull-up | Sketch |
 
 Suggested values aren't set by the sketch, so swap in your as-built parts if they differ. Wire, headers and enclosure aren't listed.

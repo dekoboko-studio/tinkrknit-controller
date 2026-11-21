@@ -12,14 +12,44 @@
 //   DIN8 GND  -> GND
 //   OLED SDA  -> GPIO22, SCL -> GPIO21, VCC -> 3V3, GND -> GND
 //   GPIO2 (onboard LED) mirrors the OUT pin so you can see data without solenoid power.
+//   Button light, wire either kind (both are always driven):
+//     blue LED -> GPIO32 through 100R, red LED -> GPIO4 through 330R, or
+//     RGB LED (WS2812B-V6) DIN -> GPIO18, VDD -> 3V3 (not 5V), GND -> GND, 100nF across VDD/GND.
+//     At 5V supply the LED needs 2.75V on DIN to read a 1, which the ESP32's 3.3V output
+//     doesn't reliably give; at 3V3 it needs 1.8V.
 //
 // ESP32 GPIOs are NOT 5V tolerant: pull the signal lines up to 3V3, never 5V.
 // GPIO12 is deliberately unused (strapping pin, a pull-up on it can stop the ESP32 booting).
+//
+// TinkrkniT controller PCB v2 (ESP32-S3-WROOM-1 soldered on the board, USB-C): the pins
+// differ, see the ESP32-S3 block below. It is chosen by the board selected in the Arduino
+// IDE, nothing to edit here. Board "ESP32S3 Dev Module", USB CDC On Boot "Enabled",
+// Flash Size "8MB", PSRAM "Disabled". The S3's strapping pins are 0, 3, 45 and 46, so
+// GPIO12 is free there and carries the clock.
 
 #include <Wire.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 
+#if defined(CONFIG_IDF_TARGET_ESP32S3)
+// TinkrkniT controller PCB v2
+#if !ARDUINO_USB_CDC_ON_BOOT
+#error "TinkrkniT PCB v2: set Tools > USB CDC On Boot to Enabled. The USB-C socket is the only serial port on this board."
+#endif
+const int ND1_PIN = 9;
+const int CAMS_PIN = 10;
+const int OUT_PIN = 11;
+const int CLOCK_PIN = 12;
+const int DIRECTION_PIN = 13;
+const int LED_PIN = 7;       // green status LED on the board
+const int RGB_LED_PIN = 18;  // WS2812B-V6 on the button board (J4 pin 2, through R8). GPIO17 spare
+const int BOOT_BTN_PIN = 0;  // BOOT button on the board, same job as the menu button
+const int MENU_BTN_PIN = 8;  // external menu button (J4 pin 1) to GND, internal pull-up
+
+const int OLED_SDA = 15;
+const int OLED_SCL = 16;
+#else
+// Classic ESP32 DevKit
 const int ND1_PIN = 25;
 const int CAMS_PIN = 14;
 const int OUT_PIN = 26;
@@ -28,11 +58,14 @@ const int DIRECTION_PIN = 13;
 const int LED_PIN = 2;
 const int EXT_LED_PIN = 32;  // external blue LED, mirrors the onboard LED (solenoid OUT)
 const int RED_LED_PIN = 4;   // external red LED, flashes while the ! warning is shown
+const int RGB_LED_PIN = 18;  // or an RGB LED (WS2812B) showing the same colors
+#define BUTTON_TWO_LEDS 1    // the separate blue + red LED outputs exist on this build
 const int BOOT_BTN_PIN = 0;  // onboard BOOT button, same job as the menu button
 const int MENU_BTN_PIN = 33; // external menu button to GND, internal pull-up
 
 const int OLED_SDA = 22;  // swapped to match the as-built wiring
 const int OLED_SCL = 21;
+#endif
 const uint8_t OLED_ADDR = 0x3C;
 
 // Protocol constants
@@ -56,11 +89,11 @@ const byte MSG_HELLO = 0x10;             // [MSG, version]
 // unknown bytes as commands.
 // 1: change signal on the LEDs. 2: feeders are yarn letters (0 = A), shown on the OLED.
 // 3: rows up to 255 needles (was 200), for the SK830's 250-needle bed.
-const byte FIRMWARE_VERSION = 3;
+const byte FIRMWARE_VERSION = 4;
 
 // Release number: tools/release.py tags the public repo "v" + this. Starts with
 // FIRMWARE_VERSION; bump the part after the dot for releases that leave the protocol alone.
-const char RELEASE_VERSION[] = "3.0";
+const char RELEASE_VERSION[] = "4.0";
 
 // CMD_PASS_INFO payload. Length-prefixed so the host can append fields later (a color
 // changer) without breaking this sketch: it keeps the bytes it knows and skips the rest.
@@ -213,6 +246,14 @@ const int DIAG_TAPS = 4;
 Debounced bootBtn = {BOOT_BTN_PIN, 30000, HIGH, HIGH, 0, 0};
 Debounced menuBtn = {MENU_BTN_PIN, 30000, HIGH, HIGH, 0, 0};
 
+// Screen saver (OLED burn-in): after SAVER_TIMEOUT_MS with no carriage movement, button press
+// or new instruction from the web app, the logo bounces round a dimmed screen. Any carriage
+// movement or a single button press wakes it; that press is swallowed so it can't count as a
+// tap or start a row reset.
+const uint32_t SAVER_TIMEOUT_MS = 15UL * 60 * 1000;  // 15 minutes
+volatile uint32_t lastActivityMs = 0;
+volatile bool saverOn = false;
+
 void toggleTestMode() {
   testMode = !testMode;
   if (testMode) {
@@ -240,7 +281,9 @@ void checkBootButton() {
   uint32_t now = millis();
   if (btn == LOW && lastBtn == HIGH) {
     pressedAt = now;
-    btnLongFired = false;
+    // A press that wakes the screen saver does nothing else: mark it as already used
+    btnLongFired = saverOn;
+    lastActivityMs = now;
   }
   if (btn == LOW && !btnLongFired && now - pressedAt >= LONG_PRESS_MS) {
     if (screen == SCREEN_DIAG) {
@@ -278,13 +321,55 @@ void checkBootButton() {
 // row reset -> two magenta flashes (starts the moment the 1s hold fires, even if still held);
 // button held (before its hold action fires) -> magenta; ! warning -> red flashing, blue off;
 // change pending between passes -> red and blue alternate every 500ms (onboard LED with blue);
-// otherwise blue mirrors the solenoid output. Blue is dimmed whenever red is on with it so the
-// magenta doesn't wash out to blue; the change alternation dims blue the same way so the
-// two colors look equally bright. The change signal outranks the ! warning; the OLED still
+// otherwise blue mirrors the solenoid output. On the separate LEDs blue is dimmed whenever red
+// is on with it so the magenta doesn't wash out to blue; the change alternation dims blue the
+// same way so the two colors look equally bright. The RGB LED gets the same red/blue states at
+// the RGB_RED/RGB_BLUE levels. The change signal outranks the ! warning; the OLED still
 // shows the ! while the LEDs are busy with the change.
 const uint32_t CHANGE_BLINK_MS = 500;
+#if defined(BUTTON_TWO_LEDS)
 const int BLUE_FULL = 255;
 const int BLUE_WITH_RED = 64;  // PWM duty out of 255; ~25% duty looks about half as bright
+#endif
+
+// RGB LED (WS2812B-V6, one LED, GRB order). Bit timing from the Worldsemi datasheet:
+// T0H 220-380ns, T1H/T0L/T1L 580ns-1us, reset (line low) >280us. The core's rgbLedWrite()
+// sends T0H and T1L of 400ns, outside that, so the bits are built here instead, at 100ns per
+// RMT tick: 0 = 300ns high + 900ns low, 1 = 700ns high + 700ns low.
+// Needle timing comes first: the needle loop (core 1) only stores the wanted color in
+// rgbWanted. rgbTask on core 0 does the sending, and starts the RMT channel there so its
+// interrupt also lands on core 0. It checks every 1ms, which also gives the >280us reset gap
+// between frames (a frame sent sooner would be passed on to a next LED instead).
+const uint8_t RGB_RED = 64;    // channel levels out of 255 (about 12mA per channel at 255);
+const uint8_t RGB_BLUE = 64;   // tune these once the button board is built
+volatile uint32_t rgbWanted = 0;  // GRB, written by the needle loop
+
+void rgbTask(void*) {
+  rmt_data_t bits[24];
+  if (!rmtInit(RGB_LED_PIN, RMT_TX_MODE, RMT_MEM_NUM_BLOCKS_1, 10000000)) {  // 100ns ticks
+    vTaskDelete(nullptr);
+  }
+  uint32_t shown = 0xFFFFFFFF;  // nothing sent yet, so the first pass turns the LED off
+  for (;;) {
+    uint32_t grb = rgbWanted;
+    if (grb != shown) {
+      for (int i = 0; i < 24; i++) {
+        bool one = grb & (1UL << (23 - i));
+        bits[i].level0 = 1;
+        bits[i].duration0 = one ? 7 : 3;
+        bits[i].level1 = 0;
+        bits[i].duration1 = one ? 7 : 9;
+      }
+      if (rmtWrite(RGB_LED_PIN, bits, 24, RMT_WAIT_FOR_EVER)) shown = grb;  // ~31us, core 0
+    }
+    vTaskDelay(1);
+  }
+}
+
+inline void rgbShow(uint8_t r, uint8_t g, uint8_t b) {
+  rgbWanted = ((uint32_t)g << 16) | ((uint32_t)r << 8) | b;
+}
+
 void updateLeds() {
   uint32_t now = millis();
   bool blue, red;
@@ -314,6 +399,7 @@ void updateLeds() {
     digitalWrite(LED_PIN, outState);
     onboardBlinking = false;
   }
+#if defined(BUTTON_TWO_LEDS)
   // Only touch the PWM when the level changes; this runs every pass of the needle loop
   static int lastBlueDuty = -1;
   int blueDuty = !blue ? 0 : ((red || changeShowing) ? BLUE_WITH_RED : BLUE_FULL);
@@ -322,6 +408,8 @@ void updateLeds() {
     lastBlueDuty = blueDuty;
   }
   digitalWrite(RED_LED_PIN, red);
+#endif
+  rgbShow(red ? RGB_RED : 0, 0, blue ? RGB_BLUE : 0);  // one store; rgbTask sends it
 }
 
 void setOut(int value) {
@@ -508,6 +596,63 @@ void processSerial() {
 Adafruit_SSD1306 display(128, 64, &Wire, -1);
 bool displayOk = false;
 
+// Tinkrknit logo for the screen saver, 35x32, 1 bit per pixel, rows padded to whole bytes.
+// Made from guide/images/logo-white-notxt.png on the website (alpha channel, mirrored to keep it
+// symmetric, threshold after resizing).
+const int LOGO_W = 35;
+const int LOGO_H = 32;
+const uint8_t LOGO_BMP[] PROGMEM = {
+  0x1F, 0xFF, 0xFF, 0xFF, 0x00,
+  0x3F, 0xFF, 0xFF, 0xFF, 0x80,
+  0x70, 0x00, 0x00, 0x01, 0xC0,
+  0xE7, 0xFF, 0xFF, 0xFC, 0xE0,
+  0xCF, 0xFF, 0xFF, 0xFE, 0x60,
+  0xDC, 0x00, 0x00, 0x07, 0x60,
+  0xDC, 0x00, 0x00, 0x07, 0x60,
+  0xCF, 0xFE, 0x0F, 0xFE, 0x60,
+  0x67, 0xFF, 0x1F, 0xFC, 0xC0,
+  0x70, 0x03, 0xB8, 0x01, 0xC0,
+  0x3F, 0xFD, 0xB7, 0xFF, 0x80,
+  0x0F, 0xFD, 0xB7, 0xFE, 0x00,
+  0x00, 0x0D, 0xB6, 0x00, 0x00,
+  0x00, 0x0D, 0xB6, 0x00, 0x00,
+  0x00, 0x0D, 0xB6, 0x00, 0x00,
+  0x00, 0x0D, 0xB6, 0x00, 0x00,
+  0x00, 0x0D, 0xB6, 0x00, 0x00,
+  0x00, 0x0D, 0xB6, 0x00, 0x00,
+  0x00, 0x0D, 0xB6, 0x00, 0x00,
+  0x00, 0x0D, 0xB6, 0x00, 0x00,
+  0x00, 0x0D, 0xB6, 0x00, 0x00,
+  0x00, 0x0D, 0xB6, 0x00, 0x00,
+  0x00, 0x0D, 0xB6, 0x00, 0x00,
+  0x00, 0x0D, 0xB6, 0x00, 0x00,
+  0x00, 0x0D, 0xB6, 0x00, 0x00,
+  0x00, 0x0D, 0xB6, 0x00, 0x00,
+  0x00, 0x0D, 0xF6, 0x00, 0x00,
+  0x00, 0x0D, 0xF6, 0x00, 0x00,
+  0x00, 0x0E, 0xEE, 0x00, 0x00,
+  0x00, 0x07, 0x1C, 0x00, 0x00,
+  0x00, 0x03, 0xF8, 0x00, 0x00,
+  0x00, 0x01, 0xF0, 0x00, 0x00,
+};
+
+// DVD style bounce: one pixel per frame each way, reversing at the screen edges
+void drawSaver(bool restart) {
+  static int x = 0, y = 0, dx = 1, dy = 1;
+  if (restart) {
+    x = esp_random() % (128 - LOGO_W + 1);
+    y = esp_random() % (64 - LOGO_H + 1);
+    dx = (esp_random() & 1) ? 1 : -1;
+    dy = (esp_random() & 1) ? 1 : -1;
+  } else {
+    x += dx;
+    y += dy;
+    if (x <= 0 || x >= 128 - LOGO_W) { dx = -dx; x = constrain(x, 0, 128 - LOGO_W); }
+    if (y <= 0 || y >= 64 - LOGO_H) { dy = -dy; y = constrain(y, 0, 64 - LOGO_H); }
+  }
+  display.drawBitmap(x, y, LOGO_BMP, LOGO_W, LOGO_H, SSD1306_WHITE);
+}
+
 // "12s", "3m", "--" style age text
 void ageText(char* out, size_t n, uint32_t stamp) {
   if (stamp == 0) { snprintf(out, n, "never"); return; }
@@ -629,12 +774,37 @@ void drawDiagScreen(bool hostSeen, bool hostFresh, bool carrActive, uint32_t las
 void displayTask(void*) {
   uint32_t prevND1 = 0, prevCAMS = 0, prevCLK = 0, prevDIR = 0;
   uint32_t lastCarriageMs = 0;
+  uint32_t prevRowsRx = rowsReceived;
+  ChangeSignal prevChange = changeSignal;
+  lastActivityMs = millis();
   for (;;) {
     uint32_t n1 = edgesND1, c = edgesCAMS, k = edgesCLK, d = edgesDIR;
     if (n1 != prevND1 || c != prevCAMS || k != prevCLK || d != prevDIR) {
       lastCarriageMs = millis();
       if (lastCarriageMs == 0) lastCarriageMs = 1;
+      lastActivityMs = lastCarriageMs;
       prevND1 = n1; prevCAMS = c; prevCLK = k; prevDIR = d;
+    }
+    // New rows or a yarn/cam change request from the web app also wake the screen, so the
+    // knitter sees what to do even before touching the carriage
+    if (rowsReceived != prevRowsRx || changeSignal != prevChange) {
+      lastActivityMs = millis();
+      prevRowsRx = rowsReceived;
+      prevChange = changeSignal;
+    }
+
+    bool idle = millis() - lastActivityMs >= SAVER_TIMEOUT_MS;
+    if (idle != saverOn) {
+      display.dim(idle);  // lower contrast while the saver runs, less wear again
+      if (idle) drawSaver(true);
+      saverOn = idle;
+    }
+    if (saverOn) {
+      display.clearDisplay();
+      drawSaver(false);
+      display.display();
+      vTaskDelay(pdMS_TO_TICKS(40));
+      continue;
     }
 
     bool hostSeen = lastHostRxMs != 0;
@@ -662,8 +832,13 @@ void setup() {
   pinMode(ND1_PIN, INPUT);
   pinMode(OUT_PIN, OUTPUT);
   pinMode(LED_PIN, OUTPUT);
+#if defined(BUTTON_TWO_LEDS)
   pinMode(EXT_LED_PIN, OUTPUT);
   pinMode(RED_LED_PIN, OUTPUT);
+#endif
+  // RGB LED sender on core 0, away from the needle loop. Its first pass turns the LED off
+  // (it can power up showing a random color).
+  xTaskCreatePinnedToCore(rgbTask, "rgb", 2048, nullptr, 1, nullptr, 0);
   pinMode(BOOT_BTN_PIN, INPUT_PULLUP);
   bootBtn.init();
   pinMode(MENU_BTN_PIN, INPUT_PULLUP);
@@ -683,6 +858,12 @@ void setup() {
   attachInterrupt(digitalPinToInterrupt(DIRECTION_PIN), isrDIR, CHANGE);
 
   Serial.begin(115200);
+#if defined(CONFIG_IDF_TARGET_ESP32S3)
+  // Native USB: with nothing reading the port (a charger, the machine's 5V, or a PC with the
+  // web app closed) a write would wait 100ms once the buffer fills, and the needle loop
+  // would miss clock pulses. Drop the bytes instead.
+  Serial.setTxTimeoutMs(0);
+#endif
 
   Wire.begin(OLED_SDA, OLED_SCL);
   Wire.setClock(400000);
