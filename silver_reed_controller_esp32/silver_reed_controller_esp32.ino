@@ -1,7 +1,8 @@
 // Silver Reed knitting machine controller - ESP32 (classic DevKit) port
 // Original design: Seeed XIAO RP2040 (knitscape/silver-reed-write)
 //
-// Pin map (GPIO numbers). Carriage inputs are grouped on the VIN/GND header side.
+// Pin map for the classic ESP32 DevKit (GPIO numbers); PCB v2 (ESP32-S3) is described below.
+// Carriage inputs are grouped on the VIN/GND header side.
 //   DIN1 ND1  -> GPIO25  (input, external pull-up to 3V3)  needle reference (display only)
 //   DIN2 KSL  -> GPIO14  (input, external pull-up to 3V3)  point cam, HIGH = in knitting range
 //   DIN3 DOB  <- GPIO26  (output)                          data out to selector
@@ -48,6 +49,8 @@ const int MENU_BTN_PIN = 8;  // external menu button (J4 pin 1) to GND, internal
 
 const int OLED_SDA = 15;
 const int OLED_SCL = 16;
+// GPIO14 (CAN_RX) and GPIO21 (CAN_TX) go to the SN65HVD230 CAN transceiver (U4, J6).
+// Not used by this firmware yet, keep them free.
 #else
 // Classic ESP32 DevKit
 const int ND1_PIN = 25;
@@ -82,18 +85,19 @@ const byte MSG_EXIT_CAMS = 0x06;
 const byte MSG_CHANGE_DIRECTION = 0x07;  // [MSG, direction]
 const byte MSG_STRING = 0x08;            // [MSG, type, length, message...]
 const byte MSG_NEEDLE = 0x09;            // [MSG, needle_index]
-const byte MSG_HELLO = 0x10;             // [MSG, version]
+const byte MSG_HELLO = 0x10;             // [MSG, version], then an info string "Firmware x.y" (v5)
 
 // Knit Designer additions (knit-designer public/js/knit/protocol.js). The web app sends
 // CMD_PASS_INFO only after MSG_HELLO has reported a version, because older firmware reads
 // unknown bytes as commands.
 // 1: change signal on the LEDs. 2: feeders are yarn letters (0 = A), shown on the OLED.
 // 3: rows up to 255 needles (was 200), for the SK830's 250-needle bed.
-const byte FIRMWARE_VERSION = 4;
+// 5: the hello is followed by the release number, for TinkrkniT's firmware updater.
+const byte FIRMWARE_VERSION = 5;
 
 // Release number: tools/release.py tags the public repo "v" + this. Starts with
 // FIRMWARE_VERSION; bump the part after the dot for releases that leave the protocol alone.
-const char RELEASE_VERSION[] = "4.0";
+const char RELEASE_VERSION[] = "5.0";
 
 // CMD_PASS_INFO payload. Length-prefixed so the host can append fields later (a color
 // changer) without breaking this sketch: it keeps the bytes it knows and skips the rest.
@@ -161,7 +165,7 @@ volatile uint32_t passClkIn = 0;   // clock edges/2 seen by interrupt while cams
 volatile uint32_t passClkOut = 0;  // clock edges/2 seen while cams LOW, between passes
 uint32_t clkAtEnter = 0, clkAtExit = 0;
 bool patternFromPc = false;     // current pattern was sent by the web app
-volatile bool testMode = false;  // built-in 3x3 checkerboard test pattern
+volatile bool testMode = false;  // built-in twill test pattern (loadTestPattern)
 char lastEvent[24] = "boot";
 
 volatile uint32_t badRows = 0;     // rows whose needle count differed from the previous row
@@ -220,7 +224,11 @@ void noteEvent(const char* msg) {
 
 void sendInfo(const char* message);
 
-// Checkerboard of 3x3 squares: 3 needles ON / 3 OFF, flipping every 3 rows.
+// Twill: 2 needles ON / 2 OFF, stepping one needle each row. The diagonals never line up into
+// vertical lines and Fair Isle floats stay at 2 needles; a missed clock pulse or row shows as a
+// kink. Needle pos (1 = left end of the window) on row rowsKnit is ON when (pos + row) % 4 < 2.
+// The tester (tinkrknit-controller-TESTER) checks every needle against this formula: change
+// both together.
 void loadTestPattern(bool left) {
   memset(pattern, 0, sizeof(pattern));
   for (int b = 0; b < MAX_NEEDLE_COUNT; b++) {
@@ -229,7 +237,7 @@ void loadTestPattern(bool left) {
     // to keep the squares on the same physical needles in both directions.
     int w = lastWindowWidth > 0 ? lastWindowWidth : MAX_NEEDLE_COUNT;
     int pos = (left && i <= w) ? (w + 1 - i) : i;
-    if ((((pos + 2) / 3) + (rowsKnit / 3)) % 2 == 0) pattern[b / 8] |= (1 << (b % 8));
+    if ((pos + rowsKnit) % 4 < 2) pattern[b / 8] |= (1 << (b % 8));
   }
   patternLength = MAX_NEEDLE_COUNT;
   patternReady = true;
@@ -514,6 +522,10 @@ void processSerial() {
         } else if (cmd == CMD_HELLO) {
           Serial.write(MSG_HELLO);
           Serial.write(FIRMWARE_VERSION);
+          // An info string, which web apps from before v5 only log.
+          char release[24];
+          snprintf(release, sizeof(release), "Firmware %s", RELEASE_VERSION);
+          sendInfo(release);
         } else if (cmd == CMD_PASS_INFO) {
           serialState = SERIAL_WAITING_INFO_LENGTH;
           serialTimeout = millis();

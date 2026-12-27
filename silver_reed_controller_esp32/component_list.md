@@ -1,6 +1,6 @@
 # Silver Reed SK840 controller: component list
 
-Every part on the controller circuit diagram. **Source** shows where each value comes from.
+Every part on the hand-wired controller circuit diagram (classic ESP32 DevKit). The TinkrkniT controller PCB v2 (ESP32-S3) has its own parts list and pin map, so this list doesn't apply to it. **Source** shows where each value comes from.
 
 | Ref | Part | Value / rating | Role and connections | Source |
 |-----|------|----------------|----------------------|--------|

@@ -1,0 +1,61 @@
+{
+  "version": "5.0",
+  "builds": {
+    "ESP32-S3": {
+      "files": [
+        {
+          "path": "esp32s3/bootloader.bin",
+          "offset": 0,
+          "size": 19968,
+          "sha256": "883bb1e4765f12902e56b4bb901d0504df2ea2396bba8d79a7b29ae87d4b3658"
+        },
+        {
+          "path": "esp32s3/partitions.bin",
+          "offset": 32768,
+          "size": 3072,
+          "sha256": "148b959cbff1c38aa8e1d5c0ba9d612c54997b945e56a63f41223eef650653a1"
+        },
+        {
+          "path": "esp32s3/boot_app0.bin",
+          "offset": 57344,
+          "size": 8192,
+          "sha256": "f94c5d786a7a8fab06ac5d10e33bf37711a6697636dc037559ea19cc410a17f0"
+        },
+        {
+          "path": "esp32s3/app.bin",
+          "offset": 65536,
+          "size": 343776,
+          "sha256": "86d2b5ffbd5872723193c4162d0041d6658fa0413b1880b44fb0aab3fb1bb8ef"
+        }
+      ]
+    },
+    "ESP32": {
+      "files": [
+        {
+          "path": "esp32/bootloader.bin",
+          "offset": 4096,
+          "size": 24992,
+          "sha256": "47bbbfca119fe87190f63a67af9d85adff6433bcf3812ec92a9b9c9416a53ad1"
+        },
+        {
+          "path": "esp32/partitions.bin",
+          "offset": 32768,
+          "size": 3072,
+          "sha256": "148b959cbff1c38aa8e1d5c0ba9d612c54997b945e56a63f41223eef650653a1"
+        },
+        {
+          "path": "esp32/boot_app0.bin",
+          "offset": 57344,
+          "size": 8192,
+          "sha256": "f94c5d786a7a8fab06ac5d10e33bf37711a6697636dc037559ea19cc410a17f0"
+        },
+        {
+          "path": "esp32/app.bin",
+          "offset": 65536,
+          "size": 342880,
+          "sha256": "ff87705b2b7e4c7d53442602e4022328bd1d42b8ad5a3648f51f5a2bac9eb5c9"
+        }
+      ]
+    }
+  }
+}

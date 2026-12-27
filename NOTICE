@@ -14,7 +14,11 @@ silver-reed-write
   with the author's permission to release it under the MIT License.
 
 The sketch uses the Adafruit GFX and Adafruit SSD1306 libraries (BSD
-license), which are installed separately and not included here.
+license) and the ESP32 Arduino core (LGPL 2.1), which are installed separately
+to build it. The compiled images in firmware/ contain them:
+  https://github.com/adafruit/Adafruit-GFX-Library
+  https://github.com/adafruit/Adafruit_SSD1306
+  https://github.com/espressif/arduino-esp32
 
 Silver Reed and Knitmaster are trademarks of their owners, who do not make,
 support or endorse this firmware.
